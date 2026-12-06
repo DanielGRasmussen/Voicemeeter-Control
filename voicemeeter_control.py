@@ -140,8 +140,10 @@ class VoiceMeeterController:
 			if enable:
 				# Get the executable path
 				if getattr(sys, "frozen", False):
-					# Running as compiled exe
-					exe_path = sys.executable
+					# Running as compiled exe. Quoted: the install folder
+					# ("Voicemeeter Control") has a space in it, and an unquoted
+					# Run-key path with spaces makes Windows fail to start it.
+					exe_path = f'"{sys.executable}"'
 				else:
 					# Running as script
 					exe_path = f'"{sys.executable}" "{os.path.abspath(sys.argv[0])}"'
@@ -227,6 +229,14 @@ class VoiceMeeterController:
         When paused, hotkeys are temporarily disabled.
         """
 		self.paused = not self.paused
+		# Actually remove the keyboard hooks while paused, rather than just
+		# ignoring the presses: a hook that is still installed intercepts its
+		# keys system-wide whether or not anything is done with them, which
+		# is why a "paused" app still got in the way of e.g. F14.
+		if self.paused:
+			self.keyboard_listener.stop()
+		else:
+			self.keyboard_listener.start()
 		status = "paused" if self.paused else "resumed"
 		self.notification_signals.show_notification.emit(f"Hotkeys {status}")
 		logger.info(f"Controller {status}")
@@ -244,7 +254,18 @@ class VoiceMeeterController:
 			python_exe = sys.executable
 
 			# Start new instance
-			if python_exe.endswith("pythonw.exe"):
+			if getattr(sys, "frozen", False):
+				# Installed exe: sys.executable IS the app, so don't pass the
+				# script path as an argument, and don't open a console window
+				# (this is a windowless tray app). Run from the install folder
+				# so config.yaml / icon.png are found.
+				subprocess.Popen(
+					[python_exe],
+					cwd=os.path.dirname(python_exe),
+					creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+					close_fds=True,
+				)
+			elif python_exe.endswith("pythonw.exe"):
 				# If running as windowless, start new windowless instance
 				subprocess.Popen([python_exe, script_path])
 			else:

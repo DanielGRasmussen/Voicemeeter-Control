@@ -1,0 +1,85 @@
+name: Build installer
+
+on:
+  push:
+    tags: ["v*"]          # e.g. v1.1.0 -> builds and publishes a release
+  workflow_dispatch:       # manual run from the Actions tab (artifact only)
+
+permissions:
+  contents: write          # needed to attach the installer to a release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      # build_installer.py prints emoji; without this the Windows runner's
+      # default cp1252 console encoding crashes it with UnicodeEncodeError.
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          } else {
+            # manual run: keep whatever build_installer.py already says
+            $v = (Select-String -Path build_installer.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Building version $v"
+
+      - name: Stamp the version into build_installer.py
+        shell: pwsh
+        run: |
+          (Get-Content build_installer.py -Raw) `
+            -replace '(?m)^APP_VERSION = ".*"', 'APP_VERSION = "${{ steps.ver.outputs.version }}"' |
+            Set-Content build_installer.py -NoNewline
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build the exe and the Inno Setup script
+        run: python build_installer.py
+
+      - name: Make sure Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after install" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Compile the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "build_output\installer\setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
+          $out = Get-ChildItem build_output\installer_output\*.exe
+          if (-not $out) { throw "No installer was produced" }
+          $out | ForEach-Object { Write-Host "Built $($_.Name) ($([math]::Round($_.Length/1MB,1)) MB)" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoicemeeterControl-Setup-${{ steps.ver.outputs.version }}
+          path: build_output/installer_output/*.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build_output/installer_output/*.exe
+          generate_release_notes: true

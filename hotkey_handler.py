@@ -77,10 +77,27 @@ class HotkeyHandler:
 		self.setup_listeners()
 
 	def setup_listeners(self):
-		"""Set up keyboard listeners for all defined hotkeys"""
+		"""Set up keyboard listeners for all defined hotkeys.
+
+		One blocking hook per key. The `keyboard` library blocks an event
+		whenever a suppressing hook returns a falsy value (None included),
+		so the handlers below must return True for anything that is NOT one
+		of our configured combos - otherwise e.g. a bare F14 would be eaten
+		even though only ctrl+f14 / shift+f14 are bound, and no other app
+		(or the page that has focus) would ever see it.
+		"""
+		# Keys whose press we blocked and so must also block the release of,
+		# so no app is left with a key-up for a key-down it never got.
+		self.blocked_keys = set()
 		for key in self.hotkey_actions.keys():
-			keyboard.on_press_key(key, self.on_key_press, suppress=True)
-			keyboard.on_release_key(key, self.on_key_release)
+			keyboard.hook_key(key, self.on_key_event, suppress=True)
+
+	def on_key_event(self, event):
+		"""Dispatch a key event. Returns True to let it through to other
+		apps, False to swallow it (see setup_listeners)."""
+		if event.event_type == keyboard.KEY_UP:
+			return self.on_key_release(event)
+		return self.on_key_press(event)
 
 	def get_pressed_modifiers(self):
 		"""Get currently pressed modifier keys"""
@@ -109,10 +126,10 @@ class HotkeyHandler:
 		# Find matching action for current modifier combination
 		action = self.find_matching_action(key, current_modifiers)
 		if not action:
-			print(f"no action: {action}")
-			print(key)
-			keyboard.press(key)
-			return
+			# Not one of our combos (e.g. bare F14 when only ctrl+f14 is
+			# bound) - leave the key completely alone.
+			return True
+		self.blocked_keys.add(key)
 
 		# Initialize or update key state
 		state_key = (key, current_modifiers)
@@ -141,16 +158,22 @@ class HotkeyHandler:
 				if time_held >= self.repeat_interval:
 					self.trigger_action(action)
 					self.key_states[state_key]["last_trigger"] = current_time
+		return False # one of ours - swallow it
 
 	def on_key_release(self, event):
 		"""Reset key state on release"""
 		key = event.name
-		current_modifiers = self.get_pressed_modifiers()
-		state_key = (key, current_modifiers)
+		# Reset every modifier combination for this key, not just the one
+		# held right now - the modifier may have been let go first.
+		for state_key, state in self.key_states.items():
+			if state_key[0] == key:
+				state["pressed"] = False
+				state["repeat_started"] = False
 
-		if state_key in self.key_states:
-			self.key_states[state_key]["pressed"] = False
-			self.key_states[state_key]["repeat_started"] = False
+		if key in self.blocked_keys:
+			self.blocked_keys.discard(key)
+			return False # we swallowed the press, swallow the release too
+		return True
 
 	def trigger_action(self, action):
 		"""Execute the callback function with its arguments"""
@@ -159,6 +182,13 @@ class HotkeyHandler:
 		kwargs = action.get("kwargs", {})
 		callback(*args, **kwargs)
 
+	def start(self):
+		"""(Re)install the keyboard hooks - the counterpart of stop()."""
+		self.stop()
+		self.setup_listeners()
+
 	def stop(self):
-		"""Clean up keyboard listeners"""
+		"""Remove every keyboard hook, so no key is intercepted at all."""
 		keyboard.unhook_all()
+		self.key_states = {}
+		self.blocked_keys = set()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 # Configuration
 APP_NAME = "Voicemeeter Control"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_PUBLISHER = "Daniel Rasmussen"
 APP_URL = "https://github.com/danielgrasmussen/voicemeeter-control"
 APP_GUID = "{4285c7a1-b182-47b7-bfed-1fd7e7096f83}"
@@ -71,6 +71,9 @@ class InstallerBuilder:
         
         # Setup subdirectories
         self.dist_dir = self.build_folder / "dist"
+        # One-folder build: PyInstaller puts the exe and its libraries in
+        # dist/<AppName>/ - that whole folder is what the installer ships.
+        self.app_dist_dir = self.dist_dir / APP_NAME.replace(" ", "")
         self.build_dir = self.build_folder / "build"
         self.installer_dir = self.build_folder / "installer"
         self.temp_dir = self.build_folder / "temp"
@@ -84,7 +87,8 @@ class InstallerBuilder:
     def clean_build_dirs(self):
         """Clean previous build artifacts"""
         print("\n🧹 Cleaning build directories...")
-        for dir_path in [self.dist_dir, self.build_dir, self.temp_dir]:
+        for dir_path in [self.dist_dir, self.build_dir, self.temp_dir,
+                         self.build_folder / "installer_output"]:
             if dir_path.exists():
                 shutil.rmtree(dir_path)
                 dir_path.mkdir(exist_ok=True)
@@ -137,17 +141,15 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,  # one-folder build: libraries sit next to the exe.
+    # (One-file builds unpack to a temp _MEI folder on every launch, which
+    # is what caused the "Failed to remove temporary directory" warning.)
     name='{APP_NAME.replace(" ", "")}',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,  # No console window
     disable_windowed_traceback=False,
     target_arch=None,
@@ -156,6 +158,17 @@ exe = EXE(
     version='{temp_dir_str}/version_info.txt',
     icon='{build_folder_str}/icon.ico',
     uac_admin=False,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='{APP_NAME.replace(" ", "")}',
 )
 '''
         
@@ -233,12 +246,17 @@ VSVersionInfo(
             else:
                 print("  ✓ Executable built successfully")
                 
-                # Copy icon.png to dist folder for the installer
+                exe_file = self.app_dist_dir / f"{APP_NAME.replace(' ', '')}.exe"
+                if not exe_file.exists():
+                    raise Exception(f"PyInstaller finished but {exe_file} is missing")
+
+                # The app loads icon.png from its working directory (the
+                # install folder), so ship it next to the exe.
                 icon_src = self.root_dir / "icon.png"
-                icon_dst = self.dist_dir / "icon.png"
+                icon_dst = self.app_dist_dir / "icon.png"
                 if icon_src.exists():
                     shutil.copy2(icon_src, icon_dst)
-                    print("  ✓ Copied icon.png to dist folder")
+                    print("  ✓ Copied icon.png next to the executable")
                 
         finally:
             os.chdir(original_dir)
@@ -249,7 +267,7 @@ VSVersionInfo(
         
         # Convert paths for Inno Setup (uses Windows paths but doesn't have escape issues)
         root_dir_str = str(self.root_dir)
-        dist_dir_str = str(self.dist_dir)
+        app_dist_str = str(self.app_dist_dir)
         build_folder_str = str(self.build_folder)
         exe_name = APP_NAME.replace(" ", "")
         
@@ -290,52 +308,110 @@ Name: "desktopicon"; Description: "{{cm:CreateDesktopIcon}}"; GroupDescription: 
 Name: "quicklaunchicon"; Description: "{{cm:CreateQuickLaunchIcon}}"; GroupDescription: "{{cm:AdditionalIcons}}"; Flags: unchecked; OnlyBelowVersion: 6.1
 
 [Files]
-Source: "{dist_dir_str}\\{{#MyAppExeName}}"; DestDir: "{{app}}"; Flags: ignoreversion
-Source: "{dist_dir_str}\\icon.png"; DestDir: "{{app}}"; Flags: ignoreversion
-Source: "{dist_dir_str}\\*"; DestDir: "{{app}}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; config.yaml is excluded here on purpose: it is installed by the separate line
+; below with onlyifdoesntexist, so an upgrade never overwrites the user's hotkeys
+; (older PyInstaller versions put a bundled copy right next to the exe).
+Source: "{app_dist_str}\\*"; DestDir: "{{app}}"; Excludes: "config.yaml"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{root_dir_str}\\config.yaml"; DestDir: "{{app}}"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{{autoprograms}}\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"
-Name: "{{autodesktop}}\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; Tasks: desktopicon
-Name: "{{userappdata}}\\Microsoft\\Internet Explorer\\Quick Launch\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; Tasks: quicklaunchicon
+Name: "{{autoprograms}}\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; WorkingDir: "{{app}}"
+Name: "{{autodesktop}}\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; WorkingDir: "{{app}}"; Tasks: desktopicon
+Name: "{{userappdata}}\\Microsoft\\Internet Explorer\\Quick Launch\\{{#MyAppName}}"; Filename: "{{app}}\\{{#MyAppExeName}}"; WorkingDir: "{{app}}"; Tasks: quicklaunchicon
 
 [Run]
-Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "{{cm:LaunchProgram,{{#StringChange(MyAppName, '&', '&&')}}}}"; Flags: nowait postinstall skipifsilent
+Filename: "{{app}}\\{{#MyAppExeName}}"; WorkingDir: "{{app}}"; Description: "{{cm:LaunchProgram,{{#StringChange(MyAppName, '&', '&&')}}}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: files; Name: "{{app}}\\config.yaml"
+; config.yaml is deliberately NOT listed here - the uninstaller asks
+; whether to delete it (see CurUninstallStepChanged below).
 Type: files; Name: "{{app}}\\*.log"
 
 [Code]
+// Voicemeeter (Basic, Banana and Potato alike) installs into
+// "Program Files (x86)\\VB\\Voicemeeter". Note {{pf}} / {{pf64}} can NOT be used
+// to find it: this installer runs in 64-bit mode, where both mean the
+// 64-bit "Program Files", so the old check never looked in (x86) and always
+// claimed Voicemeeter was missing. The exe name differs per edition
+// (Banana is voicemeeterpro.exe); VoicemeeterRemote64.dll is the Remote
+// API this app actually talks to.
+function VoicemeeterFolderHasApp(Folder: string): Boolean;
+begin
+  Result := FileExists(Folder + '\\voicemeeter.exe') or
+            FileExists(Folder + '\\voicemeeterpro.exe') or
+            FileExists(Folder + '\\voicemeeter8.exe') or
+            FileExists(Folder + '\\voicemeeter8x64.exe') or
+            FileExists(Folder + '\\VoicemeeterRemote64.dll');
+end;
+
+function IsVoicemeeterInstalled(): Boolean;
+var
+  UninstallKey: string; // (Inno's Pascal Script has no local const sections)
+begin
+  UninstallKey := 'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VB:Voicemeeter {{17359A74-1236-5467}}';
+  Result :=
+    RegKeyExists(HKLM32, UninstallKey) or
+    RegKeyExists(HKLM64, UninstallKey) or
+    VoicemeeterFolderHasApp(ExpandConstant('{{commonpf32}}\\VB\\Voicemeeter')) or
+    VoicemeeterFolderHasApp(ExpandConstant('{{commonpf64}}\\VB\\Voicemeeter'));
+end;
+
 function InitializeSetup(): Boolean;
 var
   Message: string;
 begin
   Result := True;
-  
-  // Check if Voicemeeter is installed by looking for common installation paths
-  if not FileExists(ExpandConstant('{{pf}}\\VB\\Voicemeeter\\voicemeeter.exe')) and
-     not FileExists(ExpandConstant('{{pf64}}\\VB\\Voicemeeter\\voicemeeter.exe')) and
-     not FileExists(ExpandConstant('{{pf}}\\VB\\Voicemeeter Banana\\VoicemeeterBanana.exe')) and
-     not FileExists(ExpandConstant('{{pf64}}\\VB\\Voicemeeter Banana\\VoicemeeterBanana.exe')) and
-     not FileExists(ExpandConstant('{{pf}}\\VB\\Voicemeeter Potato\\VoicemeeterPotato.exe')) and
-     not FileExists(ExpandConstant('{{pf64}}\\VB\\Voicemeeter Potato\\VoicemeeterPotato.exe')) then
+
+  if not IsVoicemeeterInstalled() then
   begin
     Message := 'Voicemeeter does not appear to be installed on this system.' + #13#10 + #13#10 +
                'This application requires Voicemeeter (Basic, Banana, or Potato) to function properly.' + #13#10 + #13#10 +
                'Would you like to continue with the installation anyway?';
-    
+
     if MsgBox(Message, mbConfirmation, MB_YESNO) = IDNO then
       Result := False;
   end;
 end;
 
+// The app lives in the tray and keeps a global keyboard hook, so it is
+// usually still running when you reinstall/upgrade or uninstall. A running
+// exe can't be overwritten or removed, which leaves a half-installed copy.
+procedure KillRunningApp();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{{sys}}\\taskkill.exe'), '/F /IM {{#MyAppExeName}}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
+    KillRunningApp();
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  KillRunningApp();
+  Result := True;
+end;
+
+// Keep or delete the user's hotkey config. Asked before the files are
+// removed so the install folder can still be cleaned up if they say Yes.
+// Silent uninstalls keep it.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ConfigPath: string;
+begin
+  if CurUninstallStep = usUninstall then
   begin
-    // Any post-installation tasks
+    ConfigPath := ExpandConstant('{{app}}\\config.yaml');
+    if FileExists(ConfigPath) and (not UninstallSilent) then
+    begin
+      if MsgBox('Also delete your settings (config.yaml)?' + #13#10 + #13#10 +
+                'Choose No to keep your hotkey configuration for a future install.',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DeleteFile(ConfigPath);
+    end;
   end;
 end;
 '''
@@ -493,7 +569,7 @@ MIT License - see LICENSE file for details
             print("✅ Build complete!")
             print(f"\n📁 All build files are in: {self.build_folder}")
             exe_name = APP_NAME.replace(" ", "")
-            print(f"   • Executable: {self.dist_dir / f'{exe_name}.exe'}")
+            print(f"   • Executable: {self.app_dist_dir / f'{exe_name}.exe'}")
             print(f"   • Installer script: {self.installer_dir / 'setup.iss'}")
             print("\n📌 Next steps:")
             print("   1. Install Inno Setup from https://jrsoftware.org/isdl.php")
